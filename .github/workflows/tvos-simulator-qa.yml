@@ -1,0 +1,81 @@
+name: Swiftfin tvOS ARM64 Simulator QA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: swiftfin-simulator-qa
+  cancel-in-progress: false
+jobs:
+  build-and-smoke:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - name: Checkout official Swiftfin 1.7.2 source
+        uses: actions/checkout@v7
+        with:
+          repository: jellyfin/Swiftfin
+          ref: 8fa2e2fd2938cb4377c9b73cc08d61e054f625ef
+          persist-credentials: false
+      - name: Verify native ARM64 runner and simulator SDK
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = 8fa2e2fd2938cb4377c9b73cc08d61e054f625ef
+          xcodebuild -version
+          xcrun --sdk appletvsimulator --show-sdk-version
+          xcrun simctl list devices available
+      - name: Install upstream build tools
+        run: brew bundle --file Brewfile
+      - name: Compile native Swiftfin tvOS simulator app
+        run: |
+          set -euo pipefail
+          xcodebuild -project Swiftfin.xcodeproj -scheme 'Swiftfin tvOS' \
+            -configuration Debug -sdk appletvsimulator \
+            -destination 'generic/platform=tvOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/swiftfin-build" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO build
+      - name: Verify bundle and package simulator artifact
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/swiftfin-build/Build/Products/Debug-appletvsimulator/Swiftfin.app"
+          test -d "$app"
+          exe=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")
+          test -f "$app/$exe"
+          lipo -archs "$app/$exe" | grep -qw arm64
+          xcrun vtool -show-build "$app/$exe" | tee "$RUNNER_TEMP/platform.txt"
+          grep -q TVOSSIMULATOR "$RUNNER_TEMP/platform.txt"
+          mkdir -p "$RUNNER_TEMP/swiftfin-out"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/swiftfin-out/Swiftfin-tvOS-ARM64-simulator.zip"
+          test "$(stat -f %z "$RUNNER_TEMP/swiftfin-out/Swiftfin-tvOS-ARM64-simulator.zip")" -le 500000000
+          (cd "$RUNNER_TEMP/swiftfin-out"; shasum -a 256 Swiftfin-tvOS-ARM64-simulator.zip > SHA256SUMS)
+      - name: Upload simulator app for online testing
+        uses: actions/upload-artifact@v7
+        with:
+          name: Swiftfin-tvOS-ARM64-simulator
+          path: ${{ runner.temp }}/swiftfin-out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Boot real Apple TV simulator and validate app launch
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/swiftfin-build/Build/Products/Debug-appletvsimulator/Swiftfin.app"
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
+          udid=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k in sorted(d,reverse=True) if ".tvOS-" in k for x in d[k] if x.get("isAvailable") and x["name"].startswith("Apple TV")))')
+          trap 'xcrun simctl shutdown "$udid" || true' EXIT
+          xcrun simctl boot "$udid" || test "$(xcrun simctl list devices | grep -F "$udid" | grep -c Booted)" -eq 1
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" "$app"
+          xcrun simctl launch "$udid" "$bundle"
+          sleep 5
+          xcrun simctl io "$udid" screenshot "$RUNNER_TEMP/swiftfin-out/launch.png"
+          xcrun simctl terminate "$udid" "$bundle"
+      - name: Upload actual launch screenshot
+        uses: actions/upload-artifact@v7
+        with:
+          name: Swiftfin-tvOS-launch-evidence
+          path: ${{ runner.temp }}/swiftfin-out/launch.png
+          if-no-files-found: error
+          retention-days: 7
